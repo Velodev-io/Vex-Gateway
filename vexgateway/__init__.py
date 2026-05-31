@@ -3,4 +3,4 @@
 Unified AI provider gateway and execution control plane for Vexon OS.
 """
 
-# TODO: implement
+__version__ = "0.1.0"
