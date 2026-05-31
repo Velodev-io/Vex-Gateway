@@ -94,7 +94,7 @@ def test_route_success(test_client):
 
     # Patch the adapter's invoke method to return our mock result
     with patch(
-        "vexgateway.api.route.OpenAICompatibleAdapter.invoke",
+        "vexgateway.core.provider_adapters.openai_compatible.OpenAICompatibleAdapter.invoke",
         new_callable=AsyncMock,
     ) as mock_invoke:
         mock_invoke.return_value = mock_result
@@ -141,7 +141,7 @@ def test_route_disabled_provider(test_client):
 
 
 def test_route_missing_provider_id_param(test_client):
-    """Test routing request with no provider_id specified in metadata or payload returns 404."""
+    """Test routing request with no provider_id returns 404 when no candidate matches."""
     payload = {
         "request_id": "req-4",
         "task_type": "chat",
@@ -152,7 +152,63 @@ def test_route_missing_provider_id_param(test_client):
 
     response = test_client.post("/route", json=payload)
     assert response.status_code == 404
-    assert "provider id must be specified" in response.json()["detail"].lower()
+    assert "no active or healthy providers" in response.json()["detail"].lower()
+
+
+def test_route_auto_routing_success(test_client):
+    """Test routing request with no provider_id successfully auto-routes when matching provider exists."""
+    # The default openai-provider registered in fixture lacks capabilities and model_map.
+    # Let's register a new provider that matches the query.
+    registry = ProviderRegistry(os.environ["VEXGATEWAY_DB_PATH"])
+    asyncio.run(
+        registry.create_provider(
+            CreateProviderRequest(
+                provider_id="auto-chat-provider",
+                provider_type=ProviderType.openai_compatible,
+                base_url="https://api.openai.com/v1",
+                auth_strategy=AuthStrategy.none,
+                capabilities=["chat"],
+                model_map={"smart-model": "gpt-4o"},
+            )
+        )
+    )
+
+    payload = {
+        "request_id": "req-auto",
+        "task_type": "chat",
+        "preferred_model": "smart-model",
+        "stream": False,
+        "payload": {"messages": [{"role": "user", "content": "Hello"}]},
+    }
+
+    mock_result = RouteResult(
+        request_id="req-auto",
+        provider_id="auto-chat-provider",
+        upstream_model="gpt-4o",
+        normalized_model="smart-model",
+        success=True,
+        fallback_used=False,
+        latency_ms=100,
+        token_usage={
+            "prompt_tokens": 10,
+            "completion_tokens": 12,
+            "total_tokens": 22,
+        },
+        raw_response_meta={},
+    )
+
+    with patch(
+        "vexgateway.core.provider_adapters.openai_compatible.OpenAICompatibleAdapter.invoke",
+        new_callable=AsyncMock,
+    ) as mock_invoke:
+        mock_invoke.return_value = mock_result
+
+        response = test_client.post("/route", json=payload)
+        assert response.status_code == 200
+        json_data = response.json()
+        assert json_data["success"] is True
+        assert json_data["provider_id"] == "auto-chat-provider"
+
 
 
 def test_route_streaming(test_client):
@@ -171,7 +227,7 @@ def test_route_streaming(test_client):
         yield {"content": " world", "finish_reason": "stop"}
 
     with patch(
-        "vexgateway.api.route.OpenAICompatibleAdapter.invoke_stream",
+        "vexgateway.core.provider_adapters.openai_compatible.OpenAICompatibleAdapter.invoke_stream",
         new=mock_generator,
     ):
         response = test_client.post("/route", json=payload)

@@ -87,6 +87,40 @@ async def init_db(db_path: str) -> None:
             ON providers(provider_type);
             """
         )
+
+        # Create usage_metrics table
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usage_metrics (
+                request_id TEXT PRIMARY KEY,
+                session_id TEXT,
+                provider_id TEXT NOT NULL,
+                normalized_model TEXT,
+                upstream_model TEXT,
+                task_type TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                estimated_cost REAL NOT NULL,
+                fallback_used INTEGER NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            """
+        )
+        # Create indexes on session_id and provider_id for performance
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_usage_metrics_session
+            ON usage_metrics(session_id);
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_usage_metrics_provider
+            ON usage_metrics(provider_id);
+            """
+        )
         await conn.commit()
 
 
@@ -295,3 +329,126 @@ async def check_db(db_path: str) -> bool:
                 return True
     except Exception:
         return False
+
+
+async def insert_usage_metric(db_path: str, metric: dict[str, Any]) -> None:
+    """Insert a usage metric record into the database."""
+    async with _get_conn(db_path) as conn:
+        await conn.execute(
+            """
+            INSERT INTO usage_metrics (
+                request_id, session_id, provider_id, normalized_model, upstream_model,
+                task_type, prompt_tokens, completion_tokens, total_tokens, latency_ms,
+                estimated_cost, fallback_used, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                metric["request_id"],
+                metric["session_id"],
+                metric["provider_id"],
+                metric["normalized_model"],
+                metric["upstream_model"],
+                metric["task_type"],
+                metric["prompt_tokens"],
+                metric["completion_tokens"],
+                metric["total_tokens"],
+                metric["latency_ms"],
+                metric["estimated_cost"],
+                1 if metric["fallback_used"] else 0,
+                metric["timestamp"],
+            ),
+        )
+        await conn.commit()
+
+
+async def get_usage_summary(
+    db_path: str, session_id: str | None = None, provider_id: str | None = None
+) -> dict[str, Any]:
+    """Get summarized usage metrics optionally filtered by session or provider."""
+    async with _get_conn(db_path) as conn:
+        query = """
+            SELECT 
+                COUNT(*) as total_requests,
+                SUM(prompt_tokens) as total_prompt_tokens,
+                SUM(completion_tokens) as total_completion_tokens,
+                SUM(total_tokens) as total_tokens,
+                SUM(estimated_cost) as total_estimated_cost,
+                AVG(latency_ms) as avg_latency_ms,
+                SUM(fallback_used) as fallback_count
+            FROM usage_metrics
+        """
+        conditions = []
+        params = []
+        if session_id is not None:
+            conditions.append("session_id = ?")
+            params.append(session_id)
+        if provider_id is not None:
+            conditions.append("provider_id = ?")
+            params.append(provider_id)
+
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+
+        async with conn.execute(query, params) as cursor:
+            row = await cursor.fetchone()
+            if row and row[0] > 0:
+                return {
+                    "total_requests": row[0],
+                    "total_prompt_tokens": row[1] or 0,
+                    "total_completion_tokens": row[2] or 0,
+                    "total_tokens": row[3] or 0,
+                    "total_estimated_cost": row[4] or 0.0,
+                    "avg_latency_ms": row[5] or 0.0,
+                    "fallback_count": row[6] or 0,
+                }
+            return {
+                "total_requests": 0,
+                "total_prompt_tokens": 0,
+                "total_completion_tokens": 0,
+                "total_tokens": 0,
+                "total_estimated_cost": 0.0,
+                "avg_latency_ms": 0.0,
+                "fallback_count": 0,
+            }
+
+
+async def list_usage_metrics(
+    db_path: str, session_id: str | None = None, provider_id: str | None = None
+) -> list[dict[str, Any]]:
+    """List individual usage metrics records optionally filtered by session or provider."""
+    async with _get_conn(db_path) as conn:
+        query = "SELECT * FROM usage_metrics"
+        conditions = []
+        params = []
+        if session_id is not None:
+            conditions.append("session_id = ?")
+            params.append(session_id)
+        if provider_id is not None:
+            conditions.append("provider_id = ?")
+            params.append(provider_id)
+
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY timestamp DESC"
+
+        async with conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "request_id": row[0],
+                    "session_id": row[1],
+                    "provider_id": row[2],
+                    "normalized_model": row[3],
+                    "upstream_model": row[4],
+                    "task_type": row[5],
+                    "prompt_tokens": row[6],
+                    "completion_tokens": row[7],
+                    "total_tokens": row[8],
+                    "latency_ms": row[9],
+                    "estimated_cost": row[10],
+                    "fallback_used": bool(row[11]),
+                    "timestamp": row[12],
+                }
+                for row in rows
+            ]
+
